@@ -1,13 +1,14 @@
 import {Zcl} from "zigbee-herdsman";
 import * as fz from "../converters/fromZigbee";
 import * as tz from "../converters/toZigbee";
+import {ColorHSV, ColorRGB} from "../lib/color";
 import * as exposes from "../lib/exposes";
 import {logger} from "../lib/logger";
 import type {ManuSpecificLumi} from "../lib/lumi";
 import * as lumi from "../lib/lumi";
 import * as m from "../lib/modernExtend";
 import * as reporting from "../lib/reporting";
-import type {DefinitionWithExtend, ModernExtend, Zh} from "../lib/types";
+import type {DefinitionWithExtend, KeyValueAny, ModernExtend, Tz, Zh} from "../lib/types";
 import * as utils from "../lib/utils";
 import {assertNumber, sleep} from "../lib/utils";
 
@@ -16,12 +17,218 @@ const ea = exposes.access;
 
 interface LumiLightCluster {
     attributes: {musicSync: number; musicSyncEffect: number; musicSyncSensitivity: number};
-    commands: {recallScene: {sceneId: number}};
+    commands: {recallScene: {sceneId: number}; setScene: {scene: Buffer}};
     commandResponses: never;
 }
 
-// Aqara lights with built-in scenes and music sync on cluster 0xFC0F (string lights, floor lamp T1)
-const lumiLightScene = (sceneMax: number): ModernExtend[] => [
+// Effects of the string lights, by what they look like (Aqara publishes no names). Ids 4 and 14 do not exist.
+const lumiLightEffects: {[name: string]: number} = {
+    breathing: 1,
+    twinkle: 2,
+    rainbow_fade: 3,
+    color_fade: 5,
+    segment_fade: 6,
+    wave: 7,
+    running_wave: 8,
+    hard_switch: 9,
+    marquee: 10,
+    marquee_2: 11,
+    marquee_fast: 12,
+    marquee_reverse: 13,
+    alternating_dim: 15,
+    color_wipe: 16,
+    comet: 17,
+    comet_reverse: 18,
+    fill: 19,
+};
+
+// Scenes stored in the string lights (firmware of 2026-11), labelled with their id and stored colours.
+const lumiLightScenes: {[label: string]: number} = Object.fromEntries(
+    (
+        [
+            [0, "white - neutral 50%"],
+            [3, "white - warm nightlight 1%"],
+            [4, "white - warm 3000K"],
+            [7, "dynamic - coral single (twinkle)"],
+            [8, "dynamic - candy cane red white (hard_switch)"],
+            [9, "dynamic - christmas red green (marquee)"],
+            [10, "dynamic - red white slow (marquee_fast)"],
+            [11, "dynamic - halloween orange purple (segment_fade)"],
+            [12, "static - red white blue"],
+            [13, "static - amber gold mint"],
+            [14, "dynamic - warm white gold (alternating_dim)"],
+            [15, "dynamic - coral aqua (marquee_2)"],
+            [16, "dynamic - blue violet red (color_fade)"],
+            [17, "dynamic - rainbow (rainbow_fade)"],
+            [18, "dynamic - neon party (fill)"],
+            [19, "dynamic - amber fire slow (rainbow_fade)"],
+            [20, "dynamic - sunset to night (color_fade)"],
+            [21, "dynamic - ice aqua (wave)"],
+            [22, "dynamic - sky blue (color_wipe)"],
+            [23, "dynamic - blue green yellow (alternating_dim)"],
+            [24, "dynamic - cyan magenta orange (rainbow_fade)"],
+            [25, "white - candle 2000K"],
+            [26, "white - daylight 9000K"],
+            [27, "dynamic - flame (marquee_2)"],
+            [28, "static - pastel"],
+            [29, "dynamic - valentine pink (wave)"],
+            [30, "static - ocean blue"],
+            [31, "static - pale magenta magenta red pale orange"],
+            [32, "dynamic - red orange yellow green (marquee_fast)"],
+            [33, "dynamic - green lime yellow (alternating_dim)"],
+            [34, "dynamic - yellow white (marquee_2)"],
+            [36, "dynamic - mint cyan pale cyan white (rainbow_fade)"],
+            [37, "dynamic - red pink magenta pale magenta (running_wave)"],
+            [38, "dynamic - red yellow mint blue (color_wipe)"],
+            [39, "dynamic - violet magenta pale magenta lime (comet)"],
+            [40, "dynamic - blue orange yellow mint (marquee)"],
+            [41, "static - green pale green pale red"],
+            [42, "static - blue sky orange"],
+            [43, "static - blue pale sky white pale cyan"],
+            [44, "dynamic - pink red orange yellow (rainbow_fade)"],
+            [45, "dynamic - blue sky cyan (wave)"],
+            [47, "dynamic - blue violet cyan white (alternating_dim)"],
+            [48, "dynamic - sky blue violet yellow (comet_reverse)"],
+            [49, "gradient - white sky blue"],
+            [50, "static - orange yellow pale yellow"],
+            [51, "dynamic - red yellow orange (alternating_dim)"],
+        ] as [number, string][]
+    ).map(([id, label]) => [`${id} ${label}`, id]),
+);
+
+const cborUint = (n: number) => (n < 24 ? [n] : n < 0x100 ? [0x18, n] : [0x1a, (n >>> 24) & 0xff, (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]);
+
+// Accepts "#rrggbb", {r, g, b} (0-255), {hue, saturation} or {x, y}. sRGB primaries (not the Wide RGB of
+// ColorRGB.toXY), which match the colours of the Aqara app on these lights. Returns one CBOR color entry {9?: 1, 4: xy}.
+const lumiLightColor = (color: unknown, withWidth: boolean): number[] => {
+    let xy: [number, number];
+    const c = color as {[k: string]: number};
+    if (utils.isObject(color) && "x" in color) {
+        xy = [c.x, c.y];
+    } else {
+        let rgb: ColorRGB;
+        if (typeof color === "string" && /^#?[0-9a-f]{6}$/i.test(color.trim())) rgb = ColorRGB.fromHex(color.trim());
+        else if (utils.isObject(color) && "r" in color) rgb = new ColorRGB(c.r / 255, c.g / 255, c.b / 255);
+        else if (utils.isObject(color) && "hue" in color) rgb = new ColorHSV(c.hue, c.saturation ?? 100, 100).toRGB();
+        else throw new Error(`Invalid color: ${JSON.stringify(color)} (use #rrggbb)`);
+        const {red: r, green: g, blue: b} = rgb.gammaCorrected();
+        const [X, Y, Z] = [
+            r * 0.4124564 + g * 0.3575761 + b * 0.1804375,
+            r * 0.2126729 + g * 0.7151522 + b * 0.072175,
+            r * 0.0193339 + g * 0.119192 + b * 0.9503041,
+        ];
+        if (X + Y + Z === 0) throw new Error("Black cannot be shown; leave the color out instead");
+        xy = [X / (X + Y + Z), Y / (X + Y + Z)];
+    }
+    const [x, y] = xy.map((v) => Math.round(v * 0xffff));
+    return [withWidth ? 0xa2 : 0xa1, ...(withWidth ? [0x09, 0x01] : []), 0x04, 0x1a, x >> 8, x & 0xff, y >> 8, y & 0xff];
+};
+
+// A scene for command 0x0A: 01 00 + a CBOR map. It must fit in one unfragmented frame (~70 bytes).
+const lumiLightSceneBuffer = (header: number[], colorsKey: number, colors: unknown, withWidth: boolean): Buffer => {
+    if (!Array.isArray(colors) || colors.length < 1 || colors.length > 23) throw new Error("colors must be an array of 1-23 colors");
+    const scene = Buffer.from([...header, colorsKey, 0x80 + colors.length, ...colors.flatMap((c) => lumiLightColor(c, withWidth))]);
+    if (scene.length > 70) throw new Error(`Scene too large for one Zigbee frame (${scene.length} > 70 bytes): use fewer colors`);
+    return scene;
+};
+
+const lumiLightEncode = {
+    /** `stretch` spreads the colors over the string, `gradient` blends them, `repeat` gives each bulb one color. */
+    static: (mode: string, colors: unknown): Buffer => {
+        if (!["repeat", "stretch", "gradient"].includes(mode)) throw new Error("mode must be repeat, stretch or gradient");
+        const n = Array.isArray(colors) ? colors.length : 0;
+        const repeat = mode === "repeat";
+        const head = [
+            0x01,
+            0x00,
+            repeat ? 0xa4 : 0xa5,
+            0x00,
+            0x03,
+            0x01,
+            repeat ? 1 : 2,
+            ...(repeat ? [] : [0x0e, mode === "gradient" ? 0xf5 : 0xf4]),
+        ];
+        return lumiLightSceneBuffer([...head, 0x0f, ...cborUint(n)], 0x10, colors, repeat);
+    },
+    /** An effect name or id, speed 1-100 and the colors it cycles through. */
+    effect: (effect: unknown, speed: unknown, colors: unknown): Buffer => {
+        const id = typeof effect === "string" && effect in lumiLightEffects ? lumiLightEffects[effect] : Number(effect);
+        if (!(id >= 1 && id <= 19)) throw new Error(`effect must be 1-19 or one of: ${Object.keys(lumiLightEffects).join(", ")}`);
+        const s = Number(speed ?? 50);
+        if (!(s >= 1 && s <= 100)) throw new Error("speed must be 1-100");
+        const n = Array.isArray(colors) ? colors.length : 0;
+        return lumiLightSceneBuffer(
+            [0x01, 0x00, 0xa5, 0x00, 0x01, 0x07, ...cborUint(id), 0x08, ...cborUint(s), 0x13, ...cborUint(n)],
+            0x14,
+            colors,
+            false,
+        );
+    },
+};
+
+const lumiLightOptions = {manufacturerCode: lumi.manufacturerCode, disableDefaultResponse: true};
+
+// Recalling or sending a scene switches music sync off. A scene sent with 0x0A also resets the light to full brightness,
+// so the previous brightness is set again.
+const lumiLightSend = async (endpoint: Zh.Endpoint, meta: Tz.Meta, command: "recallScene" | "setScene", payload: KeyValueAny) => {
+    if (meta.state?.music_sync === "ON") {
+        await endpoint.write<"manuSpecificLumiLight", LumiLightCluster>(
+            "manuSpecificLumiLight",
+            {musicSync: 0},
+            {manufacturerCode: lumi.manufacturerCode},
+        );
+    }
+    await endpoint.command<"manuSpecificLumiLight", typeof command, LumiLightCluster>(
+        "manuSpecificLumiLight",
+        command,
+        payload as never,
+        lumiLightOptions,
+    );
+    const brightness = Number(meta.state?.brightness);
+    if (command === "setScene" && brightness >= 1) {
+        await sleep(300);
+        await endpoint.command(
+            "genLevelCtrl",
+            "moveToLevel",
+            {level: Math.min(254, Math.round(brightness)), transtime: 0, optionsMask: 0, optionsOverride: 0},
+            {disableDefaultResponse: true},
+        );
+    }
+    return {music_sync: "OFF", state: "ON"};
+};
+
+const lumiLightParse = (value: unknown, key: string): KeyValueAny => {
+    const input = typeof value === "string" ? JSON.parse(value) : value;
+    const args = Array.isArray(input) ? {colors: input} : input;
+    if (!utils.isObject(args)) throw new Error(`${key} must be a JSON object`);
+    return args;
+};
+
+const LUMI_LIGHT_PATTERN_COLORS = 8;
+
+const lumiLightPatternExpose = () => {
+    const pattern = e
+        .composite("pattern", "pattern", ea.STATE_SET)
+        .withDescription("Own pattern: a layout or an effect, and the first `colors` of the color pickers")
+        .withFeature(e.enum("mode", ea.STATE_SET, ["stretch", "gradient", "repeat"]).withDescription("Layout when effect is none"))
+        .withFeature(e.enum("effect", ea.STATE_SET, ["none", ...Object.keys(lumiLightEffects)]).withDescription("Effect (none = static)"))
+        .withFeature(e.numeric("speed", ea.STATE_SET).withValueMin(1).withValueMax(100).withDescription("Effect speed"))
+        .withFeature(
+            e.numeric("colors", ea.STATE_SET).withValueMin(1).withValueMax(LUMI_LIGHT_PATTERN_COLORS).withDescription("Number of colors used"),
+        );
+    for (let i = 1; i <= LUMI_LIGHT_PATTERN_COLORS; i++) {
+        pattern.withFeature(
+            e
+                .composite("color_hs", `color_${i}`, ea.STATE_SET)
+                .withFeature(e.numeric("hue", ea.STATE_SET))
+                .withFeature(e.numeric("saturation", ea.STATE_SET)),
+        );
+    }
+    return pattern;
+};
+
+// Aqara lights with built-in scenes, own colour patterns and music sync on cluster 0xFC0F (string lights)
+const lumiLightScene = (): ModernExtend[] => [
     m.deviceAddCustomCluster("manuSpecificLumiLight", {
         name: "manuSpecificLumiLight",
         ID: 0xfc0f,
@@ -31,27 +238,75 @@ const lumiLightScene = (sceneMax: number): ModernExtend[] => [
             musicSyncEffect: {name: "musicSyncEffect", ID: 0x0015, type: Zcl.DataType.ENUM8, write: true, max: 0xff},
             musicSyncSensitivity: {name: "musicSyncSensitivity", ID: 0x0016, type: Zcl.DataType.UINT8, write: true, max: 0xff},
         },
-        commands: {recallScene: {name: "recallScene", ID: 0x00, parameters: [{name: "sceneId", type: Zcl.DataType.UINT8}]}},
+        commands: {
+            recallScene: {name: "recallScene", ID: 0x00, parameters: [{name: "sceneId", type: Zcl.DataType.UINT8}]},
+            setScene: {name: "setScene", ID: 0x0a, parameters: [{name: "scene", type: Zcl.DataType.LONG_OCTET_STR}]},
+        },
         commandsResponse: {},
     }),
     {
         isModernExtend: true,
         toZigbee: [
             {
-                key: ["scene"],
-                convertSet: async (entity, key, value) => {
-                    utils.assertNumber(value, key);
-                    await entity.command<"manuSpecificLumiLight", "recallScene", LumiLightCluster>(
-                        "manuSpecificLumiLight",
-                        "recallScene",
-                        {sceneId: value},
-                        {manufacturerCode: lumi.manufacturerCode, disableDefaultResponse: true},
-                    );
-                    return {state: {scene: value}};
+                key: ["scene", "scene_id"],
+                convertSet: async (entity, key, value, meta) => {
+                    const id = key === "scene" ? lumiLightScenes[value as string] : Number(value);
+                    if (!Number.isInteger(id) || id < 0 || id > 255) throw new Error(`Unknown scene: ${value}`);
+                    const state = await lumiLightSend(meta.device.getEndpoint(1), meta, "recallScene", {sceneId: id});
+                    const label = Object.keys(lumiLightScenes).find((k) => lumiLightScenes[k] === id);
+                    return {state: {scene_id: id, ...(label ? {scene: label} : {}), ...state}};
+                },
+            },
+            {
+                key: ["custom_scene", "custom_effect"],
+                convertSet: async (entity, key, value, meta) => {
+                    const args = lumiLightParse(value, key);
+                    const scene =
+                        key === "custom_scene"
+                            ? lumiLightEncode.static(args.mode ?? "stretch", args.colors)
+                            : lumiLightEncode.effect(args.effect, args.speed, args.colors);
+                    const state = await lumiLightSend(meta.device.getEndpoint(1), meta, "setScene", {scene});
+                    return {state: {[key]: typeof value === "string" ? value : JSON.stringify(value), ...state}};
+                },
+            },
+            {
+                key: ["pattern"],
+                convertSet: async (entity, key, value, meta) => {
+                    const pattern: KeyValueAny = {
+                        mode: "stretch",
+                        effect: "none",
+                        speed: 50,
+                        colors: 3,
+                        ...(meta.state?.pattern as KeyValueAny),
+                        ...lumiLightParse(value, key),
+                    };
+                    const colors = Array.from({length: pattern.colors}, (_, i) => pattern[`color_${i + 1}`]).filter((c) => c != null);
+                    if (colors.length === 0) return {state: {pattern}};
+                    const scene =
+                        pattern.effect === "none"
+                            ? lumiLightEncode.static(pattern.mode, colors)
+                            : lumiLightEncode.effect(pattern.effect, pattern.speed, colors);
+                    const state = await lumiLightSend(meta.device.getEndpoint(1), meta, "setScene", {scene});
+                    return {state: {pattern, ...state}};
                 },
             },
         ],
-        exposes: [e.numeric("scene", ea.SET).withValueMin(0).withValueMax(sceneMax).withDescription("Recall a built-in scene")],
+        exposes: [
+            e.enum("scene", ea.SET, Object.keys(lumiLightScenes)).withDescription("Recall a scene stored in the light"),
+            e.numeric("scene_id", ea.SET).withValueMin(0).withValueMax(255).withDescription("Recall a stored scene by its id"),
+            e
+                .text("custom_scene", ea.SET)
+                .withDescription(
+                    'Static colors as JSON, e.g. {"mode":"stretch","colors":["#ff0000","#00ff00"]}. Modes: stretch (spread ' +
+                        "evenly, max 8), gradient (same, blended), repeat (one color per bulb, repeated, max 6)",
+                ),
+            e
+                .text("custom_effect", ea.SET)
+                .withDescription(
+                    `Effect as JSON, e.g. {"effect":"comet","speed":50,"colors":["#ff0000","#0000ff"]}. Effects: ${Object.keys(lumiLightEffects).join(", ")}; speed 1-100; max 8 colors`,
+                ),
+            lumiLightPatternExpose(),
+        ],
     },
     m.binary<"manuSpecificLumiLight", LumiLightCluster>({
         name: "music_sync",
@@ -6929,7 +7184,7 @@ export const definitions: DefinitionWithExtend[] = [
         model: "LB-L13D",
         vendor: "Aqara",
         description: "Outdoor string lights H1",
-        extend: [m.identify(), m.light({colorTemp: {range: [111, 500]}, color: {modes: ["xy", "hs"]}}), ...lumiLightScene(255)],
+        extend: [m.identify(), m.light({colorTemp: {range: [111, 500]}, color: {modes: ["xy", "hs"]}}), ...lumiLightScene()],
     },
     {
         zigbeeModel: ["lumi.models.4447_6206"],
@@ -6940,7 +7195,7 @@ export const definitions: DefinitionWithExtend[] = [
             {vendor: "Aqara", model: "LB-L16D", description: "Permanent outdoor lights H1 (30 m)"},
             {vendor: "Aqara", model: "LB-L17D", description: "Permanent outdoor lights H1 (45 m)"},
         ],
-        extend: [m.identify(), m.light({colorTemp: {range: [111, 500]}, color: {modes: ["xy", "hs"]}}), ...lumiLightScene(255)],
+        extend: [m.identify(), m.light({colorTemp: {range: [111, 500]}, color: {modes: ["xy", "hs"]}}), ...lumiLightScene()],
     },
     {
         zigbeeModel: ["lumi.models.4447_6213"],
