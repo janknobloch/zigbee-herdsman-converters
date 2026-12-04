@@ -75,7 +75,6 @@ describe("Aqara Outdoor String Lights H1 (LB-L13D)", () => {
                 expect.arrayContaining([
                     "light",
                     "scene",
-                    "scene_id",
                     "custom_scene",
                     "custom_effect",
                     "pattern",
@@ -99,11 +98,10 @@ describe("Aqara Outdoor String Lights H1 (LB-L13D)", () => {
             expect(permanent.toZigbee.map((c) => c.key.join())).toStrictEqual(strings.toZigbee.map((c) => c.key.join()));
         });
 
-        it("recalls a stored scene by label, switching music sync off first", async () => {
+        it("recalls a stored scene by id, switching music sync off first", async () => {
             const device = lights();
             const endpoint = device.getEndpoint(1);
-            const label = "17 dynamic - rainbow (rainbow_fade)";
-            const {result} = await set(device, "scene", label, {music_sync: "ON"});
+            const {result} = await set(device, "scene", 17, {music_sync: "ON"});
             expect(endpoint.write).toHaveBeenCalledWith("manuSpecificLumiLight", {musicSync: 0}, {manufacturerCode: 0x115f});
             expect(endpoint.command).toHaveBeenCalledWith(
                 "manuSpecificLumiLight",
@@ -111,7 +109,7 @@ describe("Aqara Outdoor String Lights H1 (LB-L13D)", () => {
                 {sceneId: 17},
                 {manufacturerCode: 0x115f, disableDefaultResponse: true},
             );
-            expect(result).toStrictEqual({state: {scene_id: 17, scene: "17 dynamic - rainbow (rainbow_fade)", music_sync: "OFF", state: "ON"}});
+            expect(result).toStrictEqual({state: {scene: 17, music_sync: "OFF", state: "ON"}});
         });
 
         it("sends a custom effect and puts the brightness back", async () => {

@@ -42,60 +42,6 @@ const lumiLightEffects: {[name: string]: number} = {
     fill: 19,
 };
 
-// Scenes stored in the string lights (firmware of 2026-11), labelled with their id and stored colours.
-const lumiLightScenes: {[label: string]: number} = Object.fromEntries(
-    (
-        [
-            [0, "white - neutral 50%"],
-            [3, "white - warm nightlight 1%"],
-            [4, "white - warm 3000K"],
-            [7, "dynamic - coral single (twinkle)"],
-            [8, "dynamic - candy cane red white (hard_switch)"],
-            [9, "dynamic - christmas red green (marquee)"],
-            [10, "dynamic - red white slow (marquee_fast)"],
-            [11, "dynamic - halloween orange purple (segment_fade)"],
-            [12, "static - red white blue"],
-            [13, "static - amber gold mint"],
-            [14, "dynamic - warm white gold (alternating_dim)"],
-            [15, "dynamic - coral aqua (marquee_2)"],
-            [16, "dynamic - blue violet red (color_fade)"],
-            [17, "dynamic - rainbow (rainbow_fade)"],
-            [18, "dynamic - neon party (fill)"],
-            [19, "dynamic - amber fire slow (rainbow_fade)"],
-            [20, "dynamic - sunset to night (color_fade)"],
-            [21, "dynamic - ice aqua (wave)"],
-            [22, "dynamic - sky blue (color_wipe)"],
-            [23, "dynamic - blue green yellow (alternating_dim)"],
-            [24, "dynamic - cyan magenta orange (rainbow_fade)"],
-            [25, "white - candle 2000K"],
-            [26, "white - daylight 9000K"],
-            [27, "dynamic - flame (marquee_2)"],
-            [28, "static - pastel"],
-            [29, "dynamic - valentine pink (wave)"],
-            [30, "static - ocean blue"],
-            [31, "static - pale magenta magenta red pale orange"],
-            [32, "dynamic - red orange yellow green (marquee_fast)"],
-            [33, "dynamic - green lime yellow (alternating_dim)"],
-            [34, "dynamic - yellow white (marquee_2)"],
-            [36, "dynamic - mint cyan pale cyan white (rainbow_fade)"],
-            [37, "dynamic - red pink magenta pale magenta (running_wave)"],
-            [38, "dynamic - red yellow mint blue (color_wipe)"],
-            [39, "dynamic - violet magenta pale magenta lime (comet)"],
-            [40, "dynamic - blue orange yellow mint (marquee)"],
-            [41, "static - green pale green pale red"],
-            [42, "static - blue sky orange"],
-            [43, "static - blue pale sky white pale cyan"],
-            [44, "dynamic - pink red orange yellow (rainbow_fade)"],
-            [45, "dynamic - blue sky cyan (wave)"],
-            [47, "dynamic - blue violet cyan white (alternating_dim)"],
-            [48, "dynamic - sky blue violet yellow (comet_reverse)"],
-            [49, "gradient - white sky blue"],
-            [50, "static - orange yellow pale yellow"],
-            [51, "dynamic - red yellow orange (alternating_dim)"],
-        ] as [number, string][]
-    ).map(([id, label]) => [`${id} ${label}`, id]),
-);
-
 const cborUint = (n: number) => (n < 24 ? [n] : n < 0x100 ? [0x18, n] : [0x1a, (n >>> 24) & 0xff, (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]);
 
 // Accepts "#rrggbb", {r, g, b} (0-255), {hue, saturation} or {x, y}. sRGB primaries (not the Wide RGB of
@@ -248,13 +194,10 @@ const lumiLightScene = (): ModernExtend[] => [
         isModernExtend: true,
         toZigbee: [
             {
-                key: ["scene", "scene_id"],
+                key: ["scene"],
                 convertSet: async (entity, key, value, meta) => {
-                    const id = key === "scene" ? lumiLightScenes[value as string] : Number(value);
-                    if (!Number.isInteger(id) || id < 0 || id > 255) throw new Error(`Unknown scene: ${value}`);
-                    const state = await lumiLightSend(meta.device.getEndpoint(1), meta, "recallScene", {sceneId: id});
-                    const label = Object.keys(lumiLightScenes).find((k) => lumiLightScenes[k] === id);
-                    return {state: {scene_id: id, ...(label ? {scene: label} : {}), ...state}};
+                    utils.assertNumber(value, key);
+                    return {state: {scene: value, ...(await lumiLightSend(meta.device.getEndpoint(1), meta, "recallScene", {sceneId: value}))}};
                 },
             },
             {
@@ -292,8 +235,7 @@ const lumiLightScene = (): ModernExtend[] => [
             },
         ],
         exposes: [
-            e.enum("scene", ea.SET, Object.keys(lumiLightScenes)).withDescription("Recall a scene stored in the light"),
-            e.numeric("scene_id", ea.SET).withValueMin(0).withValueMax(255).withDescription("Recall a stored scene by its id"),
+            e.numeric("scene", ea.SET).withValueMin(0).withValueMax(255).withDescription("Recall a built-in scene"),
             e
                 .text("custom_scene", ea.SET)
                 .withDescription(
